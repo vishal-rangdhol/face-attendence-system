@@ -14,10 +14,12 @@ mock.module("expo-image-manipulator", () => ({
   manipulateAsync: () => Promise.resolve({ base64: "" }),
   SaveFormat: { JPEG: "jpeg" },
 }));
+mock.module("expo-file-system", () => ({
+  deleteAsync: () => Promise.resolve(),
+}));
 
 const {
   decodeBase64,
-  normalizeRgbPixels,
   l2Normalize,
   computeCosineSimilarity,
 } = await import("../src/services/faceRecognition");
@@ -28,26 +30,6 @@ describe("MobileFaceNet Biometric Pipeline (MS3)", () => {
     const decoded = decodeBase64("SGVsbG8gV29ybGQ=");
     const text = new TextDecoder().decode(decoded);
     expect(text).toBe("Hello World");
-  });
-
-  test("normalizeRgbPixels maps [0..255] RGB to [-1..1] float32 range", () => {
-    // 112 * 112 pixels, 4 channels (RGBA)
-    const rawRgba = new Uint8Array(112 * 112 * 4);
-    // Fill first pixel with R=0, G=128, B=255, A=255
-    rawRgba[0] = 0;
-    rawRgba[1] = 128;
-    rawRgba[2] = 255;
-    rawRgba[3] = 255;
-
-    const normalized = normalizeRgbPixels(rawRgba);
-    expect(normalized.length).toBe(112 * 112 * 3);
-
-    // R=0 -> (0 - 127.5) / 128 = -0.99609375
-    expect(normalized[0]).toBeCloseTo(-0.996, 2);
-    // G=128 -> (128 - 127.5) / 128 = 0.00390625
-    expect(normalized[1]).toBeCloseTo(0.004, 2);
-    // B=255 -> (255 - 127.5) / 128 = 0.99609375
-    expect(normalized[2]).toBeCloseTo(0.996, 2);
   });
 
   test("l2Normalize produces unit vector with length 1.0", () => {

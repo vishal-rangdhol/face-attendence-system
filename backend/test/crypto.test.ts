@@ -37,10 +37,12 @@ describe("Biometric Field-Level Encryption (AES-256-GCM)", () => {
     const original = [0.1, 0.2, 0.3];
     const encrypted = encryptEmbedding(original);
 
-    // Tamper with the ciphertext
+    // Tamper with the ciphertext (guarantee at least 1 character is changed)
+    const firstChar = encrypted.ciphertext[0];
+    const tamperedChar = firstChar === "A" ? "B" : "A";
     const tampered = {
       ...encrypted,
-      ciphertext: "Z" + encrypted.ciphertext.slice(1),
+      ciphertext: tamperedChar + encrypted.ciphertext.slice(1),
     };
 
     expect(() => decryptEmbedding(tampered)).toThrow();

@@ -3,9 +3,9 @@ set -e
 
 COUCHBASE_HOST="${COUCHBASE_HOST:-localhost}"
 CLUSTER_ADMIN="${COUCHBASE_ADMIN:-Administrator}"
-CLUSTER_PASS="${COUCHBASE_PASS:-Welcome@123}"
+CLUSTER_PASS="${COUCHBASE_ADMIN_PASS:?Set COUCHBASE_ADMIN_PASS before running}"
 APP_USER="${APP_USER:-attendance_backend}"
-APP_PASS="${APP_PASS:-Attendance@2026!}"
+APP_PASS="${COUCHBASE_PASS:?Set COUCHBASE_PASS before running}"
 BUCKET_NAME="attendance_system"
 SCOPE_NAME="app"
 
@@ -38,7 +38,8 @@ sleep 2
 echo "Configuring isolated RBAC user '${APP_USER}'..."
 ROLES="data_reader[${BUCKET_NAME}],data_writer[${BUCKET_NAME}],query_select[${BUCKET_NAME}],query_insert[${BUCKET_NAME}],query_update[${BUCKET_NAME}],query_delete[${BUCKET_NAME}],query_manage_index[${BUCKET_NAME}]"
 curl -s -u "${CLUSTER_ADMIN}:${CLUSTER_PASS}" -X PUT "http://${COUCHBASE_HOST}:8091/settings/rbac/users/local/${APP_USER}" \
-    -d "name=Attendance%20System%20Backend&roles=${ROLES}&password=${APP_PASS}" || true
+    -d "name=Attendance%20System%20Backend&roles=${ROLES}" \
+    --data-urlencode "password=${APP_PASS}" || true
 
 sleep 2
 

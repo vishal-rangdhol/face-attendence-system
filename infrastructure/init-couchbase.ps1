@@ -1,10 +1,15 @@
 param(
-    [string]$CouchbaseHost = "localhost",
-    [string]$ClusterAdmin = "Administrator",
-    [string]$ClusterPass = "Welcome@123",
-    [string]$AppUser = "attendance_backend",
-    [string]$AppPass = "Attendance@2026!"
+    [string]$CouchbaseHost = $(if ($env:COUCHBASE_HOST) { $env:COUCHBASE_HOST } else { "localhost" }),
+    [string]$ClusterAdmin = $(if ($env:COUCHBASE_ADMIN_USER) { $env:COUCHBASE_ADMIN_USER } else { "Administrator" }),
+    [string]$ClusterPass = $env:COUCHBASE_ADMIN_PASS,
+    [string]$AppUser = $(if ($env:COUCHBASE_USER) { $env:COUCHBASE_USER } else { "attendance_backend" }),
+    [string]$AppPass = $env:COUCHBASE_PASS
 )
+
+if ([string]::IsNullOrWhiteSpace($ClusterPass) -or [string]::IsNullOrWhiteSpace($AppPass)) {
+    Write-Error "Missing credentials. Set COUCHBASE_ADMIN_PASS and COUCHBASE_PASS environment variables (or pass -ClusterPass and -AppPass)."
+    exit 1
+}
 
 $BucketName = "attendance_system"
 $ScopeName = "app"
@@ -47,7 +52,8 @@ Start-Sleep -Seconds 2
 # 4. Create separate RBAC user 'attendance_backend' scoped strictly to 'attendance_system'
 Write-Host "Configuring isolated database user '${AppUser}'..." -ForegroundColor Cyan
 $roles = "data_reader[attendance_system],data_writer[attendance_system],query_select[attendance_system],query_insert[attendance_system],query_update[attendance_system],query_delete[attendance_system],query_manage_index[attendance_system]"
-$userBody = "name=Attendance System Backend&roles=${roles}&password=${AppPass}"
+$encodedAppPass = [uri]::EscapeDataString($AppPass)
+$userBody = "name=Attendance System Backend&roles=${roles}&password=${encodedAppPass}"
 Invoke-RestMethod -Uri "http://${CouchbaseHost}:8091/settings/rbac/users/local/${AppUser}" -Method Put -Headers $adminHeaders -Body $userBody -ErrorAction SilentlyContinue | Out-Null
 
 Start-Sleep -Seconds 2

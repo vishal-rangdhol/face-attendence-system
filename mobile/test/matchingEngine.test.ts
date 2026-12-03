@@ -20,6 +20,9 @@ mock.module("expo-image-manipulator", () => ({
   manipulateAsync: () => Promise.resolve({ base64: "" }),
   SaveFormat: { JPEG: "jpeg" },
 }));
+mock.module("expo-file-system", () => ({
+  deleteAsync: () => Promise.resolve(),
+}));
 
 const { computeCosineSimilarity, l2Normalize } = await import("../src/services/faceRecognition");
 const { storageService } = await import("../src/services/storage");
@@ -30,7 +33,6 @@ describe("Fixed Verification Threshold (0.85)", () => {
 
   test("verifies fixed verification threshold is 0.85", () => {
     expect(threshold).toBe(0.85);
-    expect(CONFIG.DEFAULT_SIMILARITY_THRESHOLD).toBe(0.85);
   });
 
   test("enforces exact matching range (0.85 - 1.00)", () => {

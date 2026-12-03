@@ -21,52 +21,57 @@ attendanceRouter.post("/submit", async (c) => {
 
   const { userId, similarityScore, verifiedOnDevice, timezone } = parseResult.data;
 
-  // 1. Validate that the user exists
+  // 1. Validate that the user exists and record attendance
   const userKey = `usr::${userId}`;
-  const user = await couchbase.get<UserDocument>("users", userKey);
-  if (!user) {
-    return c.json({ error: "User not found" }, 404);
-  }
+  let localDate = "";
+  let resolvedTz = "UTC";
 
-  if (!user.hasBiometrics) {
-    return c.json(
-      { error: "User does not have an active biometric face enrollment" },
-      400
-    );
-  }
-
-  // 2. Validate similarity score meets threshold
-  if (similarityScore < config.thresholds.defaultSimilarity) {
-    return c.json(
-      {
-        error: "Face similarity score below verification threshold",
-        score: similarityScore,
-        requiredThreshold: config.thresholds.defaultSimilarity,
-      },
-      422
-    );
-  }
-
-  // 3. Compute server-authoritative UTC timestamp and user-local calendar date
-  const userTimezone = user.timezone || timezone || "UTC";
-  const { utcTimestamp, localDate, timezone: resolvedTz } = getServerTimeContext(userTimezone);
-
-  // 4. Construct deterministic attendance key: att::<userId>::<YYYY-MM-DD>
-  const attendanceKey = `att::${userId}::${localDate}`;
-
-  const attendanceDoc: AttendanceDocument = {
-    id: attendanceKey,
-    type: "attendance",
-    userId,
-    date: localDate,
-    serverTimestamp: utcTimestamp,
-    status: "PRESENT",
-    similarityScore,
-    verifiedOnDevice,
-  };
-
-  // 5. Attempt atomic insert
   try {
+    const user = await couchbase.get<UserDocument>("users", userKey);
+    if (!user) {
+      return c.json({ error: "User not found" }, 404);
+    }
+
+    if (!user.hasBiometrics) {
+      return c.json(
+        { error: "User does not have an active biometric face enrollment" },
+        400
+      );
+    }
+
+    // 2. Validate similarity score meets threshold
+    if (similarityScore < config.thresholds.defaultSimilarity) {
+      return c.json(
+        {
+          error: "Face similarity score below verification threshold",
+          score: similarityScore,
+          requiredThreshold: config.thresholds.defaultSimilarity,
+        },
+        422
+      );
+    }
+
+    // 3. Compute server-authoritative UTC timestamp using device's submitted timezone first
+    const userTimezone = timezone || user.timezone || "UTC";
+    const timeCtx = getServerTimeContext(userTimezone);
+    localDate = timeCtx.localDate;
+    resolvedTz = timeCtx.timezone;
+
+    // 4. Construct deterministic attendance key: att::<userId>::<YYYY-MM-DD>
+    const attendanceKey = `att::${userId}::${localDate}`;
+
+    const attendanceDoc: AttendanceDocument = {
+      id: attendanceKey,
+      type: "attendance",
+      userId,
+      date: localDate,
+      serverTimestamp: timeCtx.utcTimestamp,
+      status: "PRESENT",
+      similarityScore,
+      verifiedOnDevice,
+    };
+
+    // 5. Attempt atomic insert
     await couchbase.insert("attendance", attendanceKey, attendanceDoc);
 
     return c.json(

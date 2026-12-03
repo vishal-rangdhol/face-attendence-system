@@ -1,6 +1,7 @@
 import FaceDetection, { Face } from "@react-native-ml-kit/face-detection";
 import { CONFIG } from "../config";
-import { FaceValidationResult, FaceBoundingBox } from "../types";
+import { FaceValidationResult, FaceBoundingBox, FacialLandmarks } from "../types";
+import { validateLandmarksSanity } from "./faceAlignment";
 
 export class FaceDetectionService {
   /**
@@ -153,12 +154,67 @@ export class FaceDetectionService {
       height: Math.round(face.frame.height),
     };
 
+    // 6. Extract and validate 5-point facial landmarks for canonical alignment
+    let landmarks: FacialLandmarks | undefined = undefined;
+    if (
+      face.landmarks?.leftEye?.position &&
+      face.landmarks?.rightEye?.position &&
+      face.landmarks?.noseBase?.position &&
+      face.landmarks?.mouthLeft?.position &&
+      face.landmarks?.mouthRight?.position
+    ) {
+      landmarks = {
+        leftEye: {
+          x: Math.round(face.landmarks.leftEye.position.x),
+          y: Math.round(face.landmarks.leftEye.position.y),
+        },
+        rightEye: {
+          x: Math.round(face.landmarks.rightEye.position.x),
+          y: Math.round(face.landmarks.rightEye.position.y),
+        },
+        noseBase: {
+          x: Math.round(face.landmarks.noseBase.position.x),
+          y: Math.round(face.landmarks.noseBase.position.y),
+        },
+        mouthLeft: {
+          x: Math.round(face.landmarks.mouthLeft.position.x),
+          y: Math.round(face.landmarks.mouthLeft.position.y),
+        },
+        mouthRight: {
+          x: Math.round(face.landmarks.mouthRight.position.x),
+          y: Math.round(face.landmarks.mouthRight.position.y),
+        },
+      };
+    }
+
+    if (!landmarks) {
+      return {
+        isValid: false,
+        reason: "Facial landmarks not clearly detected. Ensure direct lighting on face without heavy shadows.",
+        imageUri,
+        angles,
+        eyesOpen,
+      };
+    }
+
+    const landmarkSanity = validateLandmarksSanity(landmarks);
+    if (!landmarkSanity.isValid) {
+      return {
+        isValid: false,
+        reason: landmarkSanity.reason || "Facial landmarks are distorted or misaligned.",
+        imageUri,
+        angles,
+        eyesOpen,
+      };
+    }
+
     return {
       isValid: true,
       imageUri,
       imageWidth,
       imageHeight,
       boundingBox,
+      landmarks,
       angles,
       eyesOpen,
       metrics: { areaRatio },

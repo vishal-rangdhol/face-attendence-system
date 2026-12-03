@@ -58,7 +58,7 @@ export const RegisterScreen: React.FC<RegisterScreenProps> = ({ onSuccess, onCan
           <Text style={styles.tzText}>{detectedTimezone}</Text>
         </View>
         <Text style={styles.helpText}>
-          Attendance date boundaries (YYYY-MM-DD) will be calculated in this timezone.
+          Saved as your fallback timezone. Daily attendance dates track your device's current timezone.
         </Text>
 
         <TouchableOpacity

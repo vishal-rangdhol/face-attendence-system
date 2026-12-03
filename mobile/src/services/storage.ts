@@ -23,11 +23,6 @@ export const storageService = {
     }
   },
 
-  async clearUserProfile(): Promise<void> {
-    await SecureStore.deleteItemAsync(KEYS.USER_PROFILE);
-    await SecureStore.deleteItemAsync(KEYS.ENROLLED_EMBEDDING);
-  },
-
   async saveEnrolledEmbedding(enrollment: BiometricEnrollment): Promise<void> {
     await SecureStore.setItemAsync(KEYS.ENROLLED_EMBEDDING, JSON.stringify(enrollment));
   },

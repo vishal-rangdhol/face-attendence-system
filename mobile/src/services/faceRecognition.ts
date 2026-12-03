@@ -1,15 +1,18 @@
 import * as ImageManipulator from "expo-image-manipulator";
 import { Asset } from "expo-asset";
+import * as FileSystem from "expo-file-system";
 import jpeg from "jpeg-js";
 import { loadTensorflowModel, TfliteModel } from "react-native-fast-tflite";
-import { FaceBoundingBox } from "../types";
+import { FaceBoundingBox, FacialLandmarks } from "../types";
+import { alignFace5Points, validateLandmarksSanity } from "./faceAlignment";
+import { assessImageQuality } from "./imageQuality";
 
 let cachedModel: TfliteModel | null = null;
 
 /**
  * Loads and caches the MobileFaceNet TensorFlow Lite model.
  * Input tensor shape: [1, 112, 112, 3] (float32, normalized [-1, 1])
- * Output tensor shape: [1, 128] (float32, 128-D embedding)
+ * Output tensor shape: [1, 192] (float32, 192-D embedding)
  */
 export async function getFaceModel(): Promise<TfliteModel> {
   if (!cachedModel) {
@@ -48,67 +51,90 @@ export function decodeBase64(base64: string): Uint8Array {
 }
 
 /**
- * Normalizes an array of raw RGB [0..255] pixels into MobileFaceNet float32 [-1, 1] input tensor.
- * Formula: (pixel - 127.5) / 128.0
- */
-export function normalizeRgbPixels(rgbaData: Uint8Array): Float32Array {
-  const numPixels = 112 * 112;
-  const float32 = new Float32Array(numPixels * 3);
-  let outIdx = 0;
-
-  for (let i = 0; i < numPixels * 4; i += 4) {
-    float32[outIdx++] = (rgbaData[i] - 127.5) / 128.0;     // R
-    float32[outIdx++] = (rgbaData[i + 1] - 127.5) / 128.0; // G
-    float32[outIdx++] = (rgbaData[i + 2] - 127.5) / 128.0; // B
-  }
-
-  return float32;
-}
-
-/**
- * Crops the image around the detected face bounding box with safety padding,
- * resizes to exactly 112x112, and extracts the normalized float32 tensor.
+ * Crops around the facial region, runs Image Quality Assessment (IQA),
+ * and warps the face using 5-point landmark similarity alignment into canonical 112x112 Float32 tensor.
  */
 export async function preprocessFaceImage(
   imageUri: string,
   boundingBox?: FaceBoundingBox,
   imageWidth?: number,
-  imageHeight?: number
+  imageHeight?: number,
+  landmarks?: FacialLandmarks
 ): Promise<Float32Array> {
+  if (!landmarks) {
+    throw new Error("Cannot generate reliable biometric embedding without facial landmarks. Capture rejected.");
+  }
+
+  const sanity = validateLandmarksSanity(landmarks);
+  if (!sanity.isValid) {
+    throw new Error(`Facial alignment rejected: ${sanity.reason}`);
+  }
+
+  let originX = 0;
+  let originY = 0;
+  let cropWidth = imageWidth || 112;
+  let cropHeight = imageHeight || 112;
+  let downscaleFactor = 1;
+
   const actions: ImageManipulator.Action[] = [];
 
   if (boundingBox && imageWidth && imageHeight) {
-    // 15% bounding box padding to capture full facial contour
-    const pad = Math.round(Math.max(boundingBox.width, boundingBox.height) * 0.15);
-    const originX = Math.max(0, boundingBox.originX - pad);
-    const originY = Math.max(0, boundingBox.originY - pad);
-    const width = Math.min(imageWidth - originX, boundingBox.width + pad * 2);
-    const height = Math.min(imageHeight - originY, boundingBox.height + pad * 2);
+    // 35% margin padding around bounding box to guarantee full landmark context
+    const pad = Math.round(Math.max(boundingBox.width, boundingBox.height) * 0.35);
+    originX = Math.max(0, boundingBox.originX - pad);
+    originY = Math.max(0, boundingBox.originY - pad);
+    cropWidth = Math.min(imageWidth - originX, boundingBox.width + pad * 2);
+    cropHeight = Math.min(imageHeight - originY, boundingBox.height + pad * 2);
 
     actions.push({
-      crop: { originX, originY, width, height },
+      crop: { originX, originY, width: cropWidth, height: cropHeight },
     });
+  } else if (imageWidth && imageWidth > 640) {
+    // Guard against decoding full multi-megapixel photos in JS if no bounding box crop is given
+    actions.push({ resize: { width: 640 } });
   }
 
-  // MobileFaceNet requires exactly 112x112 input
-  actions.push({
-    resize: { width: 112, height: 112 },
-  });
-
+  // shortcut: ImageManipulator requires Base64 transfer in JS; replace with direct in-memory frame buffer when native camera C++ pipeline is implemented
   const manipResult = await ImageManipulator.manipulateAsync(
     imageUri,
     actions,
     { format: ImageManipulator.SaveFormat.JPEG, base64: true }
   );
 
-  if (!manipResult.base64) {
-    throw new Error("Face image preprocessing failed to produce base64 data");
+  try {
+    if (!manipResult.base64) {
+      throw new Error("Face image preprocessing failed to extract facial sub-region");
+    }
+
+    const jpegBytes = decodeBase64(manipResult.base64);
+    const decoded = jpeg.decode(jpegBytes, { useTArray: true });
+
+    if (!boundingBox && imageWidth && imageWidth > 640 && decoded.width > 0) {
+      downscaleFactor = decoded.width / imageWidth;
+    }
+
+    // 1. Run Image Quality Assessment on decoded face buffer
+    const quality = assessImageQuality(decoded.data, decoded.width, decoded.height);
+    if (!quality.isValid) {
+      throw new Error(quality.rejectReason || "Image quality is insufficient for biometric verification.");
+    }
+
+    // 2. Adjust landmark coordinates relative to cropped/resized sub-image origin
+    const shiftedLandmarks: FacialLandmarks = {
+      leftEye: { x: (landmarks.leftEye.x - originX) * downscaleFactor, y: (landmarks.leftEye.y - originY) * downscaleFactor },
+      rightEye: { x: (landmarks.rightEye.x - originX) * downscaleFactor, y: (landmarks.rightEye.y - originY) * downscaleFactor },
+      noseBase: { x: (landmarks.noseBase.x - originX) * downscaleFactor, y: (landmarks.noseBase.y - originY) * downscaleFactor },
+      mouthLeft: { x: (landmarks.mouthLeft.x - originX) * downscaleFactor, y: (landmarks.mouthLeft.y - originY) * downscaleFactor },
+      mouthRight: { x: (landmarks.mouthRight.x - originX) * downscaleFactor, y: (landmarks.mouthRight.y - originY) * downscaleFactor },
+    };
+
+    // 3. 5-point similarity transformation & backward bilinear interpolation directly into canonical 112x112 tensor
+    return alignFace5Points(decoded.data, decoded.width, decoded.height, shiftedLandmarks);
+  } finally {
+    if (manipResult.uri) {
+      FileSystem.deleteAsync(manipResult.uri, { idempotent: true }).catch(() => {});
+    }
   }
-
-  const jpegBytes = decodeBase64(manipResult.base64);
-  const decoded = jpeg.decode(jpegBytes, { useTArray: true });
-
-  return normalizeRgbPixels(decoded.data);
 }
 
 /**
@@ -146,16 +172,23 @@ export function computeCosineSimilarity(a: number[], b: number[]): number {
 }
 
 /**
- * End-to-end pipeline: Preprocess image -> Run MobileFaceNet inference -> L2-normalize to 128-D vector.
+ * End-to-end pipeline: Preprocess image with 5-point alignment -> Run MobileFaceNet -> L2-normalize to 192-D vector.
  */
 export async function extractFaceEmbedding(
   imageUri: string,
   boundingBox?: FaceBoundingBox,
   imageWidth?: number,
-  imageHeight?: number
+  imageHeight?: number,
+  landmarks?: FacialLandmarks
 ): Promise<number[]> {
   const model = await getFaceModel();
-  const inputTensor = await preprocessFaceImage(imageUri, boundingBox, imageWidth, imageHeight);
+  const inputTensor = await preprocessFaceImage(
+    imageUri,
+    boundingBox,
+    imageWidth,
+    imageHeight,
+    landmarks
+  );
 
   const outputs = await model.run([inputTensor.buffer as ArrayBuffer]);
   if (!outputs || outputs.length === 0) {

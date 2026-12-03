@@ -30,7 +30,6 @@ class FaceCameraView(context: Context, appContext: AppContext) : ExpoView(contex
   private var cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
   private val onFaceStatusChanged by EventDispatcher()
-  private val onPictureCaptured by EventDispatcher()
 
   private var faceDetector: FaceDetector? = null
 
@@ -219,6 +218,7 @@ class FaceCameraView(context: Context, appContext: AppContext) : ExpoView(contex
 
     val leftEye = face.leftEyeOpenProbability ?: 1.0f
     val rightEye = face.rightEyeOpenProbability ?: 1.0f
+    val smileProb = face.smilingProbability ?: 0.0f
 
     val frameArea = (frameWidth * frameHeight).toFloat()
     val faceArea = (face.boundingBox.width() * face.boundingBox.height()).toFloat()
@@ -261,6 +261,7 @@ class FaceCameraView(context: Context, appContext: AppContext) : ExpoView(contex
       "faceCount" to 1,
       "angles" to angles,
       "eyesOpen" to eyesOpen,
+      "smilingProbability" to smileProb.toDouble(),
       "areaRatio" to areaRatio.toDouble(),
       "boundingBox" to boundingBox
     ))
@@ -291,7 +292,6 @@ class FaceCameraView(context: Context, appContext: AppContext) : ExpoView(contex
             "width" to boundsOptions.outWidth,
             "height" to boundsOptions.outHeight
           )
-          onPictureCaptured(result)
           promise.resolve(result)
         }
 

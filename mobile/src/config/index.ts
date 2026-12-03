@@ -1,13 +1,12 @@
 export const CONFIG = {
   // Fixed verification threshold (0.85). Scores in [0.85, 1.00] are accepted.
   VERIFICATION_THRESHOLD: 0.85,
-  DEFAULT_SIMILARITY_THRESHOLD: 0.85,
 
   // Backend API URL:
-  // - Physical Android device over Wi-Fi: use your machine's Wi-Fi LAN IP (e.g. http://192.168.0.7:3000)
+  // - Physical Android device over Wi-Fi: use your machine's Wi-Fi LAN IP (e.g. http://192.168.0.6:3000)
   // - Android Emulator: use http://10.0.2.2:3000
   // - With USB and `adb reverse tcp:3000 tcp:3000`: use http://localhost:3000
-  API_BASE_URL: "http://192.168.0.7:3000",
+  API_BASE_URL: "http://192.168.0.6:3000",
 
   // Face Detection Quality Gates (Google ML Kit)
   FACE_VALIDATION: {

@@ -1,14 +1,6 @@
 import { CONFIG } from "../config";
 import { UserProfile, AttendanceRecord } from "../types";
 
-export interface ApiResponse<T = unknown> {
-  success?: boolean;
-  error?: string;
-  message?: string;
-  data?: T;
-  details?: unknown;
-}
-
 export class ApiClient {
   private baseUrl: string;
 
@@ -66,12 +58,17 @@ export class ApiClient {
   async enrollBiometrics(
     userId: string,
     embedding: number[],
-    consentGranted: boolean
+    consentGranted: boolean,
+    embeddings?: number[][]
   ): Promise<{ message: string; enrolledAt: string }> {
+    const payload: Record<string, any> = { userId, embedding, consentGranted };
+    if (embeddings && embeddings.length > 0) {
+      payload.embeddings = embeddings;
+    }
     const res = await fetch(`${this.baseUrl}/api/biometrics/enroll`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ userId, embedding, consentGranted }),
+      body: JSON.stringify(payload),
     });
 
     const data = await this.safeParseJson(res);

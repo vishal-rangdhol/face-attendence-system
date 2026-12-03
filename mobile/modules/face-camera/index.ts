@@ -16,6 +16,7 @@ export interface LiveFaceStatusEvent {
   faceCount: number;
   angles: { pitch: number; yaw: number; roll: number };
   eyesOpen?: { left: number; right: number };
+  smilingProbability?: number;
   areaRatio: number;
   boundingBox?: { x: number; y: number; width: number; height: number };
 }
@@ -30,7 +31,6 @@ export interface FaceCameraViewProps extends ViewProps {
   isActive?: boolean;
   facing?: "front" | "back";
   onFaceStatusChanged?: (event: { nativeEvent: LiveFaceStatusEvent }) => void;
-  onPictureCaptured?: (event: { nativeEvent: PictureCapturedEvent }) => void;
 }
 
 export interface FaceCameraRef {

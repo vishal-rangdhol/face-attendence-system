@@ -2,6 +2,7 @@ import ExpoModulesCore
 import UIKit
 import AVFoundation
 import Vision
+import ImageIO
 
 public class FaceCameraView: ExpoView, AVCaptureVideoDataOutputSampleBufferDelegate, AVCapturePhotoCaptureDelegate {
   private let session = AVCaptureSession()
@@ -12,9 +13,43 @@ public class FaceCameraView: ExpoView, AVCaptureVideoDataOutputSampleBufferDeleg
   private let analysisQueue = DispatchQueue(label: "com.lcu.facecamera.analysisQueue")
 
   private var pendingCapturePromise: Promise?
+  private var isConfigured = false
+  private let stateLock = NSLock()
+  private var _isActive: Bool = true
+  private var _facing: String = "front"
 
   let onFaceStatusChanged = EventDispatcher()
-  let onPictureCaptured = EventDispatcher()
+
+  var isActive: Bool {
+    get { stateLock.lock(); defer { stateLock.unlock() }; return _isActive }
+    set {
+      stateLock.lock()
+      let changed = _isActive != newValue
+      _isActive = newValue
+      stateLock.unlock()
+      guard changed else { return }
+      sessionQueue.async { [weak self] in
+        guard let self = self, self.isConfigured else { return }
+        if newValue {
+          if !self.session.isRunning { self.session.startRunning() }
+        } else {
+          if self.session.isRunning { self.session.stopRunning() }
+        }
+      }
+    }
+  }
+
+  var facing: String {
+    get { stateLock.lock(); defer { stateLock.unlock() }; return _facing }
+    set {
+      stateLock.lock()
+      let changed = _facing != newValue
+      _facing = newValue
+      stateLock.unlock()
+      guard changed else { return }
+      reconfigureCameraInput()
+    }
+  }
 
   public required init(appContext: AppContext? = nil) {
     super.init(appContext: appContext)
@@ -34,10 +69,31 @@ public class FaceCameraView: ExpoView, AVCaptureVideoDataOutputSampleBufferDeleg
       }
     } else {
       sessionQueue.async { [weak self] in
-        if self?.session.isRunning == false {
-          self?.session.startRunning()
+        guard let self = self else { return }
+        if self.isActive && !self.session.isRunning {
+          self.session.startRunning()
         }
       }
+    }
+  }
+
+  private func cameraPosition() -> AVCaptureDevice.Position {
+    return facing == "back" ? .back : .front
+  }
+
+  private func reconfigureCameraInput() {
+    sessionQueue.async { [weak self] in
+      guard let self = self, self.isConfigured else { return }
+      self.session.beginConfiguration()
+      for input in self.session.inputs {
+        self.session.removeInput(input)
+      }
+      if let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: self.cameraPosition()),
+         let input = try? AVCaptureDeviceInput(device: device),
+         self.session.canAddInput(input) {
+        self.session.addInput(input)
+      }
+      self.session.commitConfiguration()
     }
   }
 
@@ -47,8 +103,8 @@ public class FaceCameraView: ExpoView, AVCaptureVideoDataOutputSampleBufferDeleg
       self.session.beginConfiguration()
       self.session.sessionPreset = .high
 
-      guard let frontCamera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front),
-            let input = try? AVCaptureDeviceInput(device: frontCamera) else {
+      guard let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: self.cameraPosition()),
+            let input = try? AVCaptureDeviceInput(device: camera) else {
         self.session.commitConfiguration()
         return
       }
@@ -68,6 +124,7 @@ public class FaceCameraView: ExpoView, AVCaptureVideoDataOutputSampleBufferDeleg
       }
 
       self.session.commitConfiguration()
+      self.isConfigured = true
 
       DispatchQueue.main.async {
         let preview = AVCaptureVideoPreviewLayer(session: self.session)
@@ -77,7 +134,9 @@ public class FaceCameraView: ExpoView, AVCaptureVideoDataOutputSampleBufferDeleg
         self.previewLayer = preview
       }
 
-      self.session.startRunning()
+      if self.isActive {
+        self.session.startRunning()
+      }
     }
   }
 
@@ -85,6 +144,8 @@ public class FaceCameraView: ExpoView, AVCaptureVideoDataOutputSampleBufferDeleg
 
   public func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
     guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+    let frameWidth = CVPixelBufferGetWidth(pixelBuffer)
+    let frameHeight = CVPixelBufferGetHeight(pixelBuffer)
 
     let request = VNDetectFaceLandmarksRequest { [weak self] (req, error) in
       guard let self = self else { return }
@@ -95,10 +156,11 @@ public class FaceCameraView: ExpoView, AVCaptureVideoDataOutputSampleBufferDeleg
         self.emitNoFace()
         return
       }
-      self.analyzeFaceObservations(results)
+      self.analyzeFaceObservations(results, frameWidth: frameWidth, frameHeight: frameHeight)
     }
 
-    let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .leftMirrored, options: [:])
+    let orientation: CGImagePropertyOrientation = facing == "back" ? .right : .leftMirrored
+    let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: orientation, options: [:])
     try? handler.perform([request])
   }
 
@@ -114,7 +176,7 @@ public class FaceCameraView: ExpoView, AVCaptureVideoDataOutputSampleBufferDeleg
     }
   }
 
-  private func analyzeFaceObservations(_ faces: [VNFaceObservation]) {
+  private func analyzeFaceObservations(_ faces: [VNFaceObservation], frameWidth: Int, frameHeight: Int) {
     if faces.isEmpty {
       emitNoFace()
       return
@@ -193,8 +255,58 @@ public class FaceCameraView: ExpoView, AVCaptureVideoDataOutputSampleBufferDeleg
       reason = "Move slightly back from camera"
     }
 
+    // 5-Point Landmark Extraction (Apple Vision -> Image Pixel Coordinate System)
+    var landmarksMap: [String: [String: Double]]? = nil
+    if let landmarks = face.landmarks {
+      // In Apple Vision, boundingBox origin is bottom-left [0..1] and landmark points
+      // are relative to the bounding box [0..1].
+      // Map to top-left image pixel coordinates to match ML Kit Android:
+      // x_pixel = (bbox.origin.x + pt.x * bbox.size.width) * frameWidth
+      // y_pixel = (1.0 - (bbox.origin.y + pt.y * bbox.size.height)) * frameHeight
+      let fW = Double(frameWidth)
+      let fH = Double(frameHeight)
+      func mapVisionPoint(_ pt: CGPoint) -> [String: Double] {
+        let px = Double(bbox.origin.x + pt.x * bbox.size.width) * fW
+        let py = Double(1.0 - (bbox.origin.y + pt.y * bbox.size.height)) * fH
+        return ["x": px, "y": py]
+      }
+
+      if let leftEye = landmarks.leftEye,
+         let rightEye = landmarks.rightEye,
+         let nose = landmarks.nose,
+         let lips = landmarks.outerLips,
+         leftEye.pointCount > 0,
+         rightEye.pointCount > 0,
+         nose.pointCount > 0,
+         lips.pointCount >= 4 {
+
+        let avgLeftEye = CGPoint(
+          x: leftEye.normalizedPoints.map { $0.x }.reduce(0, +) / CGFloat(leftEye.pointCount),
+          y: leftEye.normalizedPoints.map { $0.y }.reduce(0, +) / CGFloat(leftEye.pointCount)
+        )
+        let avgRightEye = CGPoint(
+          x: rightEye.normalizedPoints.map { $0.x }.reduce(0, +) / CGFloat(rightEye.pointCount),
+          y: rightEye.normalizedPoints.map { $0.y }.reduce(0, +) / CGFloat(rightEye.pointCount)
+        )
+        // Nose base is the lowest vertical point in bottom-left coordinates (min y)
+        let noseBase = nose.normalizedPoints.min(by: { $0.y < $1.y }) ?? nose.normalizedPoints[0]
+
+        // Outer mouth corners: left mouth corner (min x) and right mouth corner (max x)
+        let mouthLeft = lips.normalizedPoints.min(by: { $0.x < $1.x }) ?? lips.normalizedPoints[0]
+        let mouthRight = lips.normalizedPoints.max(by: { $0.x < $1.x }) ?? lips.normalizedPoints[lips.pointCount - 1]
+
+        landmarksMap = [
+          "leftEye": mapVisionPoint(avgLeftEye),
+          "rightEye": mapVisionPoint(avgRightEye),
+          "noseBase": mapVisionPoint(noseBase),
+          "mouthLeft": mapVisionPoint(mouthLeft),
+          "mouthRight": mapVisionPoint(mouthRight)
+        ]
+      }
+    }
+
     DispatchQueue.main.async { [weak self] in
-      self?.onFaceStatusChanged([
+      var payload: [String: Any] = [
         "status": status,
         "reason": reason,
         "faceCount": 1,
@@ -202,7 +314,11 @@ public class FaceCameraView: ExpoView, AVCaptureVideoDataOutputSampleBufferDeleg
         "eyesOpen": ["left": leftEyeOpen, "right": rightEyeOpen],
         "areaRatio": areaRatio,
         "boundingBox": ["x": x, "y": y, "width": width, "height": height]
-      ])
+      ]
+      if let landmarksMap = landmarksMap {
+        payload["landmarks"] = landmarksMap
+      }
+      self?.onFaceStatusChanged(payload)
     }
   }
 
@@ -237,14 +353,22 @@ public class FaceCameraView: ExpoView, AVCaptureVideoDataOutputSampleBufferDeleg
     do {
       try photoData.write(to: filePath)
       let uri = filePath.absoluteString
+      var pixelWidth = 0
+      var pixelHeight = 0
+      if let src = CGImageSourceCreateWithData(photoData as CFData, nil),
+         let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] {
+        let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        let orient = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        let swapped = orient >= 5 && orient <= 8
+        pixelWidth = swapped ? h : w
+        pixelHeight = swapped ? w : h
+      }
       let result: [String: Any] = [
         "uri": uri,
-        "width": Int(self.bounds.width),
-        "height": Int(self.bounds.height)
+        "width": pixelWidth,
+        "height": pixelHeight
       ]
-      DispatchQueue.main.async { [weak self] in
-        self?.onPictureCaptured(result)
-      }
       promise.resolve(result)
     } catch {
       promise.reject("CAPTURE_ERROR", "Failed to write photo to disk: \(error.localizedDescription)")

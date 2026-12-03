@@ -29,6 +29,9 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const deviceTimezone =
+    Intl.DateTimeFormat().resolvedOptions().timeZone || user?.timezone || undefined;
+
   useEffect(() => {
     loadCachedAndFetch();
   }, [user?.id]);
@@ -42,10 +45,10 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
     }
 
     // 2. Fetch fresh records from backend
-    await fetchRemoteRecords();
+    await fetchRemoteRecords(cached.length > 0);
   };
 
-  const fetchRemoteRecords = async () => {
+  const fetchRemoteRecords = async (hasFallbackRecords = records.length > 0) => {
     if (!user) {
       setIsLoading(false);
       return;
@@ -58,8 +61,8 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
       await storageService.saveCachedAttendance(remote);
     } catch (err: any) {
       console.warn("[HistoryScreen] Remote fetch failed:", err.message);
-      // If we don't even have cached records, show error
-      if (records.length === 0) {
+      // Only show error banner when no cached records are already on screen
+      if (!hasFallbackRecords) {
         setErrorMsg("Could not sync history with backend. Working offline.");
       }
     } finally {
@@ -70,7 +73,7 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
 
   const handleRefresh = async () => {
     setIsRefreshing(true);
-    await fetchRemoteRecords();
+    await fetchRemoteRecords(records.length > 0);
   };
 
   // Metrics Calculations
@@ -79,8 +82,20 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
       return { totalDays: 0, thisMonth: 0, avgScore: 0 };
     }
 
-    const now = new Date();
-    const currentMonthPrefix = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+    let currentMonthPrefix: string;
+    try {
+      currentMonthPrefix = new Intl.DateTimeFormat("en-CA", {
+        timeZone: deviceTimezone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      })
+        .format(new Date())
+        .slice(0, 7);
+    } catch {
+      const now = new Date();
+      currentMonthPrefix = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+    }
     const thisMonthCount = records.filter((r) => r.date.startsWith(currentMonthPrefix)).length;
 
     const totalScore = records.reduce((sum, r) => sum + (r.similarityScore || 0), 0);
@@ -91,7 +106,7 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
       thisMonth: thisMonthCount,
       avgScore,
     };
-  }, [records]);
+  }, [records, deviceTimezone]);
 
   // Format pure calendar date (YYYY-MM-DD): no timezone shifting
   const formatDate = (dateStr: string) => {
@@ -119,7 +134,7 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({
         minute: "2-digit",
         second: "2-digit",
         hour12: true,
-        timeZone: user?.timezone || undefined,
+        timeZone: deviceTimezone,
       });
     } catch {
       return isoStr.slice(11, 19);

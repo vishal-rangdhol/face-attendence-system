@@ -6,12 +6,19 @@ import {
   TouchableOpacity,
   ActivityIndicator,
   Image,
+  Platform,
 } from "react-native";
 import { useCameraPermissions } from "expo-camera";
 import * as FileSystem from "expo-file-system";
 import { FaceGuideOverlay } from "./FaceGuideOverlay";
-import { FaceValidationResult, FaceBoundingBox } from "../types";
+import { FaceValidationResult, FaceBoundingBox, LivenessChallengeType } from "../types";
 import { faceDetectionService } from "../services/faceDetection";
+import {
+  createLivenessState,
+  stepLivenessState,
+  LivenessState,
+  LIVENESS_THRESHOLDS,
+} from "../services/liveness";
 import {
   FaceCameraView,
   FaceCameraRef,
@@ -42,6 +49,15 @@ export const CameraCaptureView: React.FC<CameraCaptureViewProps> = ({
   const [capturedValidation, setCapturedValidation] = useState<FaceValidationResult | null>(null);
   const [isCapturing, setIsCapturing] = useState<boolean>(false);
   const alignedStartTimeRef = useRef<number | null>(null);
+  // Apple Vision lacks a native smile classifier; keep iOS to calibrated blink/head_turn checks
+  const livenessPool: LivenessChallengeType[] | undefined =
+    Platform.OS === "ios" ? ["blink", "head_turn"] : undefined;
+  const livenessRef = useRef<LivenessState | null>(null);
+  if (!livenessRef.current) {
+    livenessRef.current = createLivenessState(undefined, undefined, livenessPool);
+  }
+  const [livenessPassed, setLivenessPassed] = useState<boolean>(false);
+  const [livenessPrompt, setLivenessPrompt] = useState<string>(livenessRef.current.prompt);
 
   // 1. Permission checks
   if (!permission) {
@@ -77,6 +93,34 @@ export const CameraCaptureView: React.FC<CameraCaptureViewProps> = ({
     const data = event.nativeEvent;
     setLiveFaceEvent(data);
 
+    // Verification mode enforces randomized active liveness challenge before capture
+    if (mode === "verification" && livenessRef.current) {
+      const now = Date.now();
+      if (
+        !livenessRef.current.passed &&
+        now - livenessRef.current.startedAt > LIVENESS_THRESHOLDS.CHALLENGE_TIMEOUT_MS
+      ) {
+        livenessRef.current = createLivenessState(undefined, now, livenessPool);
+      }
+
+      livenessRef.current = stepLivenessState(livenessRef.current, data);
+      setLivenessPassed(livenessRef.current.passed);
+      setLivenessPrompt(livenessRef.current.prompt);
+
+      if (!livenessRef.current.passed) {
+        alignedStartTimeRef.current = null;
+        if (data.status === "NO_FACE") {
+          setOverlayStatus("idle");
+        } else if (data.status === "MULTIPLE_FACES") {
+          setOverlayStatus("invalid");
+        } else {
+          setOverlayStatus("detecting");
+        }
+        setFeedbackMessage(`Liveness: ${livenessRef.current.prompt}`);
+        return;
+      }
+    }
+
     if (data.status !== "ALIGNED") {
       alignedStartTimeRef.current = null;
 
@@ -107,11 +151,12 @@ export const CameraCaptureView: React.FC<CameraCaptureViewProps> = ({
       if (!alignedStartTimeRef.current) {
         alignedStartTimeRef.current = now;
       }
+      const holdDurationMs = 1200;
       const elapsed = now - alignedStartTimeRef.current;
-      const remainingSeconds = Math.max(1, Math.ceil((3500 - elapsed) / 1000));
-      setFeedbackMessage(`✓ Face aligned! Hold steady • ${remainingSeconds}s...`);
+      const remainingSeconds = Math.max(1, Math.ceil((holdDurationMs - elapsed) / 1000));
+      setFeedbackMessage(`✓ Live verified! Hold steady • ${remainingSeconds}s...`);
 
-      if (elapsed >= 3500) {
+      if (elapsed >= holdDurationMs) {
         alignedStartTimeRef.current = null;
         setFeedbackMessage("✓ Scanning face...");
         handleCapture();
@@ -140,29 +185,30 @@ export const CameraCaptureView: React.FC<CameraCaptureViewProps> = ({
 
       setCapturedPreview(photo.uri);
 
-      // 1. Calculate face bounding box in photo pixel dimensions for accurate cropping
+      // 1. Calculate face bounding box & landmarks on photo for accurate alignment
       let boundingBox: FaceBoundingBox | undefined = undefined;
+      let landmarks = undefined;
 
-      // Primary: Detect precise face bounding box on the captured photo using ML Kit
+      // Primary: Detect precise face bounding box & 5-point landmarks on photo using ML Kit
       try {
         const mlResult = await faceDetectionService.detectAndValidateFace(
           photo.uri,
           photo.width,
           photo.height
         );
-        if (mlResult.boundingBox) {
-          boundingBox = mlResult.boundingBox;
+        if (!mlResult.isValid) {
+          setOverlayStatus("invalid");
+          setFeedbackMessage(mlResult.reason || "Face validation failed. Please retake.");
+          setIsCapturing(false);
+          return;
         }
-      } catch {}
-
-      // Fallback: Scale normalized bounding box from live event
-      if (!boundingBox && liveFaceEvent?.boundingBox && photo.width && photo.height) {
-        boundingBox = {
-          originX: Math.max(0, Math.round(liveFaceEvent.boundingBox.x * photo.width)),
-          originY: Math.max(0, Math.round(liveFaceEvent.boundingBox.y * photo.height)),
-          width: Math.round(liveFaceEvent.boundingBox.width * photo.width),
-          height: Math.round(liveFaceEvent.boundingBox.height * photo.height),
-        };
+        boundingBox = mlResult.boundingBox;
+        landmarks = mlResult.landmarks;
+      } catch (err: any) {
+        setOverlayStatus("invalid");
+        setFeedbackMessage(err.message || "Face detection failed on captured photo.");
+        setIsCapturing(false);
+        return;
       }
 
       // Construct validation result from the single photo and live verified metrics
@@ -172,11 +218,13 @@ export const CameraCaptureView: React.FC<CameraCaptureViewProps> = ({
         imageWidth: photo.width,
         imageHeight: photo.height,
         boundingBox,
+        landmarks,
         angles: liveFaceEvent?.angles,
         eyesOpen: liveFaceEvent?.eyesOpen,
         metrics: liveFaceEvent?.areaRatio ? { areaRatio: liveFaceEvent.areaRatio } : undefined,
-        isLive: true,
-        livenessMethod: "passive_gate",
+        isLive: mode === "verification" ? Boolean(livenessRef.current?.passed) : true,
+        livenessMethod: mode === "verification" ? "active_challenge" : "passive_gate",
+        livenessChallenge: mode === "verification" ? livenessRef.current?.challenge : undefined,
       };
 
       setCapturedValidation(validationResult);
@@ -197,6 +245,14 @@ export const CameraCaptureView: React.FC<CameraCaptureViewProps> = ({
     }
   };
 
+  const handleResetLiveness = () => {
+    alignedStartTimeRef.current = null;
+    livenessRef.current = createLivenessState(undefined, Date.now(), livenessPool);
+    setLivenessPassed(false);
+    setLivenessPrompt(livenessRef.current.prompt);
+    setFeedbackMessage(`Liveness: ${livenessRef.current.prompt}`);
+  };
+
   const handleRetake = async () => {
     if (capturedPreview) {
       try {
@@ -206,7 +262,10 @@ export const CameraCaptureView: React.FC<CameraCaptureViewProps> = ({
     setCapturedPreview(null);
     setCapturedValidation(null);
     setOverlayStatus("idle");
-    setFeedbackMessage("Position face in oval guide");
+    handleResetLiveness();
+    if (mode !== "verification") {
+      setFeedbackMessage("Position face in oval guide");
+    }
   };
 
   const handleConfirm = () => {
@@ -264,18 +323,31 @@ export const CameraCaptureView: React.FC<CameraCaptureViewProps> = ({
             <TouchableOpacity style={styles.retakeBtn} onPress={handleRetake}>
               <Text style={styles.retakeBtnText}>Retake</Text>
             </TouchableOpacity>
-            <TouchableOpacity style={styles.confirmBtn} onPress={handleConfirm}>
-              <Text style={styles.confirmBtnText}>Use Face</Text>
-            </TouchableOpacity>
+            {capturedValidation && (
+              <TouchableOpacity style={styles.confirmBtn} onPress={handleConfirm}>
+                <Text style={styles.confirmBtnText}>Use Face</Text>
+              </TouchableOpacity>
+            )}
           </View>
         ) : mode === "verification" ? (
-          <View style={styles.autoCapturePill}>
-            {isCapturing ? (
-              <ActivityIndicator color="#38BDF8" size="small" />
-            ) : (
-              <Text style={styles.autoCaptureText}>
-                {isAligned ? "✓ Face aligned • Hold still for 3s" : "Align face inside oval guide"}
-              </Text>
+          <View style={styles.autoCaptureRow}>
+            <View style={styles.autoCapturePill}>
+              {isCapturing ? (
+                <ActivityIndicator color="#38BDF8" size="small" />
+              ) : (
+                <Text style={styles.autoCaptureText}>
+                  {livenessPassed
+                    ? isAligned
+                      ? "✓ Live verified • Capturing..."
+                      : "✓ Live verified • Align face in oval"
+                    : livenessPrompt}
+                </Text>
+              )}
+            </View>
+            {!livenessPassed && !isCapturing && (
+              <TouchableOpacity style={styles.resetLivenessBtn} onPress={handleResetLiveness}>
+                <Text style={styles.resetLivenessText}>↻ New</Text>
+              </TouchableOpacity>
             )}
           </View>
         ) : (
@@ -405,15 +477,33 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
+  autoCaptureRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
   autoCapturePill: {
     backgroundColor: "rgba(15, 23, 42, 0.9)",
     paddingVertical: 12,
-    paddingHorizontal: 24,
+    paddingHorizontal: 20,
     borderRadius: 24,
     borderWidth: 1.5,
     borderColor: "#38BDF8",
     alignItems: "center",
     justifyContent: "center",
+  },
+  resetLivenessBtn: {
+    backgroundColor: "rgba(15, 23, 42, 0.9)",
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    borderRadius: 24,
+    borderWidth: 1,
+    borderColor: "#475569",
+  },
+  resetLivenessText: {
+    color: "#CBD5E1",
+    fontSize: 13,
+    fontWeight: "600",
   },
   autoCaptureText: {
     color: "#F8FAFC",

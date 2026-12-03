@@ -8,6 +8,15 @@ export interface TimeContext {
   timezone: string;
 }
 
+export function isValidTimeZone(tz: string): boolean {
+  try {
+    Intl.DateTimeFormat(undefined, { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Computes the server-authoritative UTC timestamp and the local date (YYYY-MM-DD)
  * calculated within the user's configured IANA timezone.
@@ -21,11 +30,9 @@ export function getServerTimeContext(userTimezone?: string): TimeContext {
 
   let resolvedTimezone = "UTC";
   if (userTimezone) {
-    try {
-      // Validate timezone identifier
-      Intl.DateTimeFormat(undefined, { timeZone: userTimezone });
+    if (isValidTimeZone(userTimezone)) {
       resolvedTimezone = userTimezone;
-    } catch {
+    } else {
       console.warn(`[TimeService] Invalid timezone '${userTimezone}' provided. Falling back to UTC.`);
       resolvedTimezone = "UTC";
     }

@@ -12,10 +12,15 @@ export function createRateLimiter(options: RateLimitOptions) {
   const store = new Map<string, { count: number; resetTime: number }>();
 
   return async function rateLimiter(c: Context, next: Next) {
-    const ip =
-      c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ||
-      c.req.header("cf-connecting-ip") ||
-      "unknown-client";
+    // Use Bun's socket peer IP instead of spoofable forwarding headers on direct LAN connections
+    const envObj = c.env as
+      | {
+          requestIP?: (req: Request) => { address: string } | null;
+          server?: { requestIP?: (req: Request) => { address: string } | null };
+        }
+      | undefined;
+    const bunServer = envObj?.server ?? envObj;
+    const ip = bunServer?.requestIP?.(c.req.raw)?.address || "unknown-client";
 
     const now = Date.now();
     const client = store.get(ip);

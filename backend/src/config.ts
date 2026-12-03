@@ -1,19 +1,12 @@
-function getValidatedBiometricKey(): string {
-  const key = process.env.BIOMETRIC_ENCRYPTION_KEY?.trim();
-  if (!key) {
-    throw new Error(
-      "FATAL: BIOMETRIC_ENCRYPTION_KEY environment variable is missing. " +
-      "It is required to encrypt biometric templates at rest using AES-256-GCM. " +
-      "Generate a secure 32-byte (256-bit) secret with: openssl rand -hex 32"
-    );
+function requireEnvSecret(name: string, hint: string, minLength = 1): string {
+  const value = process.env[name]?.trim();
+  if (!value) {
+    throw new Error(`FATAL: ${name} environment variable is missing. ${hint}`);
   }
-  if (key.length < 32) {
-    throw new Error(
-      `FATAL: BIOMETRIC_ENCRYPTION_KEY is too short (${key.length} characters). ` +
-      "It must be at least 32 characters long to ensure cryptographic security."
-    );
+  if (value.length < minLength) {
+    throw new Error(`FATAL: ${name} must be at least ${minLength} characters long.`);
   }
-  return key;
+  return value;
 }
 
 export const config = {
@@ -22,8 +15,8 @@ export const config = {
     host: process.env.COUCHBASE_HOST || "localhost",
     queryPort: Number(process.env.COUCHBASE_QUERY_PORT || 8093),
     adminPort: Number(process.env.COUCHBASE_ADMIN_PORT || 8091),
-    user: process.env.COUCHBASE_USER || "Administrator",
-    pass: process.env.COUCHBASE_PASS || "password",
+    user: process.env.COUCHBASE_USER || "attendance_backend",
+    pass: requireEnvSecret("COUCHBASE_PASS", "Set the Couchbase application password in backend/.env."),
     bucket: process.env.COUCHBASE_BUCKET || "attendance_system",
     scope: process.env.COUCHBASE_SCOPE || "app",
   },
@@ -31,6 +24,10 @@ export const config = {
     defaultSimilarity: Number(process.env.DEFAULT_SIMILARITY_THRESHOLD || 0.85),
   },
   security: {
-    biometricKey: getValidatedBiometricKey(),
+    biometricKey: requireEnvSecret(
+      "BIOMETRIC_ENCRYPTION_KEY",
+      "It is required to encrypt biometric templates at rest using AES-256-GCM. Generate with: openssl rand -hex 32",
+      32
+    ),
   },
 };

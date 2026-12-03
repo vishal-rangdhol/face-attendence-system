@@ -21,44 +21,58 @@ biometricsRouter.post("/enroll", async (c) => {
     );
   }
 
-  const { userId, embedding, modelVersion, consentGranted } = parseResult.data;
-
-  // 1. Verify user exists
-  const userKey = `usr::${userId}`;
-  const user = await couchbase.get<UserDocument>("users", userKey);
-  if (!user) {
-    return c.json({ error: "User not found" }, 404);
-  }
-
-  const now = new Date().toISOString();
-  const bioId = `bio_${userId}`;
-  const bioKey = `bio::${userId}`;
-
-  // Encrypt the 192-D biometric vector with AES-256-GCM before database write
-  const encrypted = encryptEmbedding(embedding);
-
-  const biometricDoc: BiometricDocument = {
-    id: bioId,
-    userId,
-    type: "biometric",
-    encryptedEmbedding: encrypted.ciphertext,
-    iv: encrypted.iv,
-    tag: encrypted.tag,
-    embeddingDimension: embedding.length,
-    modelVersion: modelVersion || "MobileFaceNet-v1",
-    consentGranted,
-    consentTimestamp: now,
-    enrolledAt: now,
-  };
+  const { userId, embedding, embeddings, modelVersion, consentGranted } = parseResult.data;
 
   try {
-    // 2. Persist encrypted biometric document
+    // 1. Verify user exists
+    const userKey = `usr::${userId}`;
+    const user = await couchbase.get<UserDocument>("users", userKey);
+    if (!user) {
+      return c.json({ error: "User not found" }, 404);
+    }
+
+    const now = new Date().toISOString();
+    const bioId = `bio_${userId}`;
+    const bioKey = `bio::${userId}`;
+
+    // Encrypt the primary 192-D biometric vector with AES-256-GCM before database write
+    const encrypted = encryptEmbedding(embedding);
+
+    const biometricDoc: BiometricDocument = {
+      id: bioId,
+      userId,
+      type: "biometric",
+      encryptedEmbedding: encrypted.ciphertext,
+      iv: encrypted.iv,
+      tag: encrypted.tag,
+      embeddingDimension: embedding.length,
+      modelVersion: modelVersion || "MobileFaceNet-v1",
+      consentGranted,
+      consentTimestamp: now,
+      enrolledAt: now,
+    };
+    // Encrypt every template in multi-stage embeddings before persistence to ensure zero plaintext vectors at rest
+    if (embeddings && embeddings.length > 0) {
+      biometricDoc.encryptedEmbeddings = embeddings.map((tmpl) => encryptEmbedding(tmpl));
+    }
+
+    // 2. Persist encrypted biometric document (preserving prior template for rollback if user update fails)
+    const prevBio = user.hasBiometrics ? await couchbase.get<BiometricDocument>("biometrics", bioKey) : null;
     await couchbase.upsert("biometrics", bioKey, biometricDoc);
 
     // 3. Update user profile flag
-    user.hasBiometrics = true;
-    user.updatedAt = now;
-    await couchbase.upsert("users", userKey, user);
+    try {
+      user.hasBiometrics = true;
+      user.updatedAt = now;
+      await couchbase.upsert("users", userKey, user);
+    } catch (userUpdateErr) {
+      if (prevBio) {
+        await couchbase.upsert("biometrics", bioKey, prevBio).catch(() => {});
+      } else {
+        await couchbase.delete("biometrics", bioKey).catch(() => {});
+      }
+      throw userUpdateErr;
+    }
 
     return c.json({
       success: true,

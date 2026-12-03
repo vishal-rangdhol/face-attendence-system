@@ -9,7 +9,7 @@ class FaceCameraModule : Module() {
     Name("FaceCamera")
 
     View(FaceCameraView::class) {
-      Events("onFaceStatusChanged", "onPictureCaptured")
+      Events("onFaceStatusChanged")
 
       Prop("isActive") { view: FaceCameraView, active: Boolean? ->
         view.isActive = active ?: true

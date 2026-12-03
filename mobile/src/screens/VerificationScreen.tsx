@@ -50,6 +50,11 @@ export const VerificationScreen: React.FC<VerificationScreenProps> = ({
       Alert.alert("Error", "No valid image captured.");
       return;
     }
+    if (!capture.isLive) {
+      deleteTempImage(capture.imageUri);
+      Alert.alert("Liveness Required", "Active liveness challenge was not completed. Please try again.");
+      return;
+    }
 
     setIsMatching(true);
     setSimilarityScore(null);
@@ -60,24 +65,31 @@ export const VerificationScreen: React.FC<VerificationScreenProps> = ({
       // 1. Fetch enrolled biometric template
       const enrolled = await storageService.getEnrolledEmbedding();
       if (!enrolled || !enrolled.embedding || enrolled.embedding.length === 0) {
+        deleteTempImage(capture.imageUri);
         Alert.alert(
-          "Enrollment Missing",
-          "No enrolled biometric template found on this device. Please enroll your face first.",
+          "Device Template Missing",
+          "Biometric template was not found on this device. Remove face biometrics on Home and re-enroll on this device.",
           [{ text: "OK", onPress: onBack }]
         );
         return;
       }
 
-      // 2. Extract 128-D embedding from captured face via MobileFaceNet TFLite
+      // 2. Extract 192-D embedding from aligned captured face via MobileFaceNet TFLite
       const liveEmbedding = await extractFaceEmbedding(
         capture.imageUri,
         capture.boundingBox,
         capture.imageWidth,
-        capture.imageHeight
+        capture.imageHeight,
+        capture.landmarks
       );
 
-      // 3. Compute cosine similarity between live capture and enrolled template
-      const score = computeCosineSimilarity(liveEmbedding, enrolled.embedding);
+      // 3. Compute cosine similarity across all enrolled templates (multi-template matching)
+      const templates =
+        enrolled.embeddings && enrolled.embeddings.length > 0
+          ? enrolled.embeddings
+          : [enrolled.embedding];
+      const scores = templates.map((tmpl) => computeCosineSimilarity(liveEmbedding, tmpl));
+      const score = Math.max(...scores);
       setSimilarityScore(score);
 
       // 4. Haptic / tactile feedback
@@ -99,11 +111,13 @@ export const VerificationScreen: React.FC<VerificationScreenProps> = ({
 
     setIsSubmitting(true);
     try {
+      const deviceTimezone =
+        Intl.DateTimeFormat().resolvedOptions().timeZone || user.timezone || "UTC";
       const res = await api.submitAttendance({
         userId: user.id,
         similarityScore,
         verifiedOnDevice: true,
-        timezone: user.timezone,
+        timezone: deviceTimezone,
       });
 
       setSubmittedRecord(res.record);
@@ -183,7 +197,7 @@ export const VerificationScreen: React.FC<VerificationScreenProps> = ({
         <View style={styles.card}>
           <Text style={styles.sectionHeader}>On-Device Face Verification</Text>
           <Text style={styles.cardText}>
-            Hands-free biometric attendance: Align your face within the guide. The front camera automatically detects face pose and verifies a natural eye blink, matching against your enrolled template.
+            Hands-free biometric attendance: Complete the randomized liveness check (blink, smile, or slight head turn), then hold steady inside the oval guide.
           </Text>
 
           <TouchableOpacity style={styles.primaryBtn} onPress={() => setShowCamera(true)}>
@@ -224,6 +238,7 @@ export const VerificationScreen: React.FC<VerificationScreenProps> = ({
 
               <Text style={styles.comparisonSubtext}>
                 Cosine Similarity: {similarityScore.toFixed(4)} • Required: {CONFIG.VERIFICATION_THRESHOLD.toFixed(2)}
+                {capturedFace.livenessChallenge ? ` • Live: ${capturedFace.livenessChallenge}` : ""}
               </Text>
 
               {!isMatch && (

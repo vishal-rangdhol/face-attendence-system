@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useRef, useEffect } from "react";
 import {
   View,
   Text,
@@ -8,6 +8,7 @@ import {
   Image,
   Alert,
   ActivityIndicator,
+  BackHandler,
 } from "react-native";
 import { Header } from "../components/Header";
 import { CameraCaptureView } from "../components/CameraCaptureView";
@@ -15,7 +16,7 @@ import { UserProfile, FaceValidationResult } from "../types";
 import { CONFIG } from "../config";
 import { storageService } from "../services/storage";
 import { api } from "../services/api";
-import { extractFaceEmbedding } from "../services/faceRecognition";
+import { extractFaceEmbedding, l2Normalize } from "../services/faceRecognition";
 import * as FileSystem from "expo-file-system";
 
 interface EnrollmentScreenProps {
@@ -24,15 +25,58 @@ interface EnrollmentScreenProps {
   onEnrollmentComplete?: () => void;
 }
 
+interface EnrollmentStage {
+  id: number;
+  label: string;
+  shortDesc: string;
+  hint: string;
+}
+
+const ENROLLMENT_STAGES: EnrollmentStage[] = [
+  {
+    id: 0,
+    label: "Frontal Neutral",
+    shortDesc: "Look straight at the camera",
+    hint: "Keep a natural, neutral expression with direct lighting.",
+  },
+  {
+    id: 1,
+    label: "Expression / Tilt",
+    shortDesc: "Natural smile or slight tilt",
+    hint: "Show a slight smile or turn your head slightly (5-10°).",
+  },
+  {
+    id: 2,
+    label: "Alternative / Glasses",
+    shortDesc: "Alternative lighting or glasses",
+    hint: "If you wear glasses, capture with/without glasses, or under different lighting.",
+  },
+];
+
 export const EnrollmentScreen: React.FC<EnrollmentScreenProps> = ({
   user,
   onBack,
   onEnrollmentComplete,
 }) => {
   const [consentGranted, setConsentGranted] = useState<boolean>(false);
-  const [showCamera, setShowCamera] = useState<boolean>(false);
-  const [validatedFace, setValidatedFace] = useState<FaceValidationResult | null>(null);
+  const [activeStage, setActiveStage] = useState<number | null>(null);
+  const [capturedStages, setCapturedStages] = useState<(FaceValidationResult | null)[]>([
+    null,
+    null,
+    null,
+  ]);
   const [isEnrolling, setIsEnrolling] = useState<boolean>(false);
+
+  const capturedStagesRef = useRef<(FaceValidationResult | null)[]>(capturedStages);
+  const isEnrollingRef = useRef<boolean>(isEnrolling);
+
+  useEffect(() => {
+    capturedStagesRef.current = capturedStages;
+  }, [capturedStages]);
+
+  useEffect(() => {
+    isEnrollingRef.current = isEnrolling;
+  }, [isEnrolling]);
 
   const deleteTempImage = (uri?: string | null) => {
     if (uri && (uri.startsWith("file://") || uri.startsWith("/"))) {
@@ -40,13 +84,65 @@ export const EnrollmentScreen: React.FC<EnrollmentScreenProps> = ({
     }
   };
 
+  // Cleanup abandoned temporary enrollment images when EnrollmentScreen unmounts
+  useEffect(() => {
+    return () => {
+      if (!isEnrollingRef.current) {
+        capturedStagesRef.current.forEach((capture) => {
+          if (capture?.imageUri) {
+            deleteTempImage(capture.imageUri);
+          }
+        });
+      }
+    };
+  }, []);
+
+  // Handle Android hardware back navigation to dismiss active camera or back out
+  useEffect(() => {
+    const onBackPress = () => {
+      if (activeStage !== null) {
+        setActiveStage(null);
+        return true;
+      }
+      return false;
+    };
+
+    const subscription = BackHandler.addEventListener("hardwareBackPress", onBackPress);
+    return () => subscription.remove();
+  }, [activeStage]);
+
+  const completedCount = capturedStages.filter(Boolean).length;
+  const allStagesCompleted = completedCount === ENROLLMENT_STAGES.length;
+
+  const handleStartStage = (stageIndex: number) => {
+    if (!consentGranted) {
+      Alert.alert("Consent Required", "Please review and accept the biometric consent agreement first.");
+      return;
+    }
+    setActiveStage(stageIndex);
+  };
+
+  const handleValidatedCapture = (result: FaceValidationResult) => {
+    if (activeStage === null) return;
+
+    const previousCapture = capturedStages[activeStage];
+    if (previousCapture?.imageUri) {
+      deleteTempImage(previousCapture.imageUri);
+    }
+
+    const updated = [...capturedStages];
+    updated[activeStage] = result;
+    setCapturedStages(updated);
+    setActiveStage(null);
+  };
+
   const handleConfirmEnrollment = async () => {
     if (!user) {
       Alert.alert("Error", "No user profile found.");
       return;
     }
-    if (!validatedFace || !validatedFace.imageUri) {
-      Alert.alert("Error", "No validated face image available for enrollment.");
+    if (!allStagesCompleted) {
+      Alert.alert("Incomplete", "Please complete all 3 enrollment stages before confirming.");
       return;
     }
     if (!consentGranted) {
@@ -56,47 +152,71 @@ export const EnrollmentScreen: React.FC<EnrollmentScreenProps> = ({
 
     setIsEnrolling(true);
     try {
-      // 1. Generate 128-D L2-normalized embedding via MobileFaceNet TFLite
-      const embedding = await extractFaceEmbedding(
-        validatedFace.imageUri,
-        validatedFace.boundingBox,
-        validatedFace.imageWidth,
-        validatedFace.imageHeight
-      );
+      // 1. Generate 192-D embeddings for all 3 aligned facial captures
+      const extractedEmbeddings: number[][] = [];
+      for (let i = 0; i < capturedStages.length; i++) {
+        const capture = capturedStages[i]!;
+        if (!capture.imageUri) {
+          throw new Error(`Stage ${i + 1} image is missing. Please retake.`);
+        }
+        const emb = await extractFaceEmbedding(
+          capture.imageUri,
+          capture.boundingBox,
+          capture.imageWidth,
+          capture.imageHeight,
+          capture.landmarks
+        );
+        extractedEmbeddings.push(emb);
+      }
 
-      // 2. Persist in local secure storage
+      // 2. Compute normalized centroid embedding (average across all stages)
+      const centroid = new Float32Array(extractedEmbeddings[0].length);
+      for (const emb of extractedEmbeddings) {
+        for (let j = 0; j < emb.length; j++) {
+          centroid[j] += emb[j];
+        }
+      }
+      for (let j = 0; j < centroid.length; j++) {
+        centroid[j] /= extractedEmbeddings.length;
+      }
+      const primaryEmbedding = l2Normalize(centroid);
+
+      // 3. Persist multi-template dataset in local secure storage
       const enrollmentData = {
         userId: user.id,
-        embedding,
-        embeddingDimension: embedding.length,
+        embedding: primaryEmbedding,
+        embeddings: extractedEmbeddings,
+        embeddingDimension: primaryEmbedding.length,
         modelVersion: CONFIG.MODEL.MODEL_VERSION,
         enrolledAt: new Date().toISOString(),
       };
       await storageService.saveEnrolledEmbedding(enrollmentData);
 
-      // 3. Sync to backend Couchbase database
+      // 4. Sync multi-template dataset to backend Couchbase database
       let backendSynced = false;
       try {
-        await api.enrollBiometrics(user.id, embedding, true);
+        await api.enrollBiometrics(user.id, primaryEmbedding, true, extractedEmbeddings);
         backendSynced = true;
       } catch (err: any) {
         console.warn("Backend biometric sync failed:", err.message);
       }
 
-      // 4. Update local user profile
+      // 5. Update local user profile
       const updatedUser = { ...user, hasBiometrics: true };
       await storageService.saveUserProfile(updatedUser);
 
+      // Clean up temporary image files
+      capturedStages.forEach((c) => deleteTempImage(c?.imageUri));
+
       Alert.alert(
-        "Enrollment Successful",
+        "Multistage Enrollment Successful",
         backendSynced
-          ? `Your face template (${embedding.length}-D vector) has been securely extracted and synced with the backend database.`
-          : `Your face template (${embedding.length}-D vector) has been securely stored locally. (Backend was unreachable; template will be used for on-device matching).`,
+          ? `All 3 face templates (${primaryEmbedding.length}-D vectors) have been securely aligned and synced with the backend.`
+          : `All 3 face templates (${primaryEmbedding.length}-D vectors) have been saved locally for high-precision matching.`,
         [
           {
             text: "Proceed",
             onPress: () => {
-              deleteTempImage(validatedFace?.imageUri);
               if (onEnrollmentComplete) onEnrollmentComplete();
               else onBack();
             },
@@ -104,8 +224,7 @@ export const EnrollmentScreen: React.FC<EnrollmentScreenProps> = ({
         ]
       );
     } catch (err: any) {
-      deleteTempImage(validatedFace?.imageUri);
-      Alert.alert("Enrollment Failed", err.message || "Failed to generate face embedding.");
+      Alert.alert("Enrollment Failed", err.message || "Failed to generate face embeddings.");
     } finally {
       setIsEnrolling(false);
     }
@@ -127,17 +246,15 @@ export const EnrollmentScreen: React.FC<EnrollmentScreenProps> = ({
     );
   }
 
-  // Camera Fullscreen Modal/View
-  if (showCamera) {
+  // Camera Fullscreen Modal/View for Active Stage
+  if (activeStage !== null) {
+    const stage = ENROLLMENT_STAGES[activeStage];
     return (
       <CameraCaptureView
         mode="enrollment"
-        instructionTitle="Enrollment: Face Capture"
-        onCancel={() => setShowCamera(false)}
-        onValidatedCapture={(result) => {
-          setValidatedFace(result);
-          setShowCamera(false);
-        }}
+        instructionTitle={`Stage ${stage.id + 1}/3: ${stage.label}`}
+        onCancel={() => setActiveStage(null)}
+        onValidatedCapture={handleValidatedCapture}
       />
     );
   }
@@ -146,117 +263,115 @@ export const EnrollmentScreen: React.FC<EnrollmentScreenProps> = ({
     <ScrollView style={styles.container} contentContainerStyle={styles.scrollContent}>
       <Header
         title="Face Enrollment"
-        subtitle={`Enrolling profile: ${user.name} (${user.id})`}
+        subtitle={`Enrolling: ${user.name} (${user.id})`}
       />
 
       {/* Step 1: Explicit Consent Banner */}
-      {!validatedFace && (
-        <View style={styles.card}>
-          <Text style={styles.sectionHeader}>Biometric Privacy Consent</Text>
-          <Text style={styles.consentText}>
-            To mark attendance via face recognition, your device will capture a facial image to detect facial landmarks and compute an on-device mathematical feature vector.
+      <View style={styles.card}>
+        <Text style={styles.sectionHeader}>Multistage Biometric Enrollment</Text>
+        <Text style={styles.consentText}>
+          To achieve production accuracy across variations (glasses, expressions, lighting), we capture 3 quick angles to generate multi-template biometrics.
+        </Text>
+        <View style={styles.privacyBullet}>
+          <Text style={styles.bulletDot}>✓</Text>
+          <Text style={styles.bulletText}>All 3 captures are processed and matched 100% on-device.</Text>
+        </View>
+        <View style={styles.privacyBullet}>
+          <Text style={styles.bulletDot}>✓</Text>
+          <Text style={styles.bulletText}>No raw photographs are uploaded to the backend or saved permanently.</Text>
+        </View>
+
+        <TouchableOpacity
+          style={[styles.consentCheckRow, consentGranted && styles.consentCheckActive]}
+          onPress={() => setConsentGranted((prev) => !prev)}
+        >
+          <View style={[styles.checkbox, consentGranted && styles.checkboxChecked]}>
+            {consentGranted && <Text style={styles.checkmark}>✓</Text>}
+          </View>
+          <Text style={styles.consentCheckLabel}>
+            I give explicit consent to enroll my multistage face biometrics.
           </Text>
-          <View style={styles.privacyBullet}>
-            <Text style={styles.bulletDot}>✓</Text>
-            <Text style={styles.bulletText}>All processing occurs 100% on this mobile device.</Text>
-          </View>
-          <View style={styles.privacyBullet}>
-            <Text style={styles.bulletDot}>✓</Text>
-            <Text style={styles.bulletText}>No raw photographs are uploaded to the backend or saved permanently.</Text>
-          </View>
-          <View style={styles.privacyBullet}>
-            <Text style={styles.bulletDot}>✓</Text>
-            <Text style={styles.bulletText}>You can delete your enrolled biometric data at any time.</Text>
-          </View>
+        </TouchableOpacity>
+      </View>
 
-          <TouchableOpacity
-            style={[styles.consentCheckRow, consentGranted && styles.consentCheckActive]}
-            onPress={() => setConsentGranted((prev) => !prev)}
-          >
-            <View style={[styles.checkbox, consentGranted && styles.checkboxChecked]}>
-              {consentGranted && <Text style={styles.checkmark}>✓</Text>}
-            </View>
-            <Text style={styles.consentCheckLabel}>
-              I give explicit consent to enroll my face biometrics.
+      {/* Step 2: 3-Stage Capture Cards */}
+      <View style={styles.card}>
+        <View style={styles.progressHeader}>
+          <Text style={styles.sectionHeader}>Enrollment Stages</Text>
+          <View style={styles.progressPill}>
+            <Text style={styles.progressPillText}>{completedCount} of 3 Ready</Text>
+          </View>
+        </View>
+
+        <View style={styles.stagesList}>
+          {ENROLLMENT_STAGES.map((stage) => {
+            const capture = capturedStages[stage.id];
+            const isDone = !!capture;
+
+            return (
+              <View key={stage.id} style={[styles.stageCard, isDone && styles.stageCardDone]}>
+                <View style={styles.stageTopRow}>
+                  <View style={[styles.stageBadge, isDone && styles.stageBadgeDone]}>
+                    <Text style={styles.stageBadgeText}>{isDone ? "✓" : `${stage.id + 1}`}</Text>
+                  </View>
+                  <View style={styles.stageInfo}>
+                    <Text style={styles.stageTitle}>{stage.label}</Text>
+                    <Text style={styles.stageDesc}>{stage.shortDesc}</Text>
+                  </View>
+                  <TouchableOpacity
+                    style={[
+                      styles.stageActionBtn,
+                      isDone ? styles.stageRetakeBtn : styles.stageCaptureBtn,
+                      !consentGranted && styles.disabledBtn,
+                    ]}
+                    disabled={!consentGranted}
+                    onPress={() => handleStartStage(stage.id)}
+                  >
+                    <Text style={isDone ? styles.stageRetakeBtnText : styles.stageCaptureBtnText}>
+                      {isDone ? "Retake" : "Capture"}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+
+                {isDone && capture.imageUri && (
+                  <View style={styles.stagePreviewContainer}>
+                    <Image source={{ uri: capture.imageUri }} style={styles.stageThumbnail} />
+                    <View style={styles.stageDetails}>
+                      <Text style={styles.stageMetricText}>
+                        Yaw: {capture.angles?.yaw}° • Pitch: {capture.angles?.pitch}°
+                      </Text>
+                      <Text style={styles.stageMetricStatus}>✓ Aligned & Quality Checked</Text>
+                    </View>
+                  </View>
+                )}
+
+                <Text style={styles.stageHint}>Tip: {stage.hint}</Text>
+              </View>
+            );
+          })}
+        </View>
+
+        <TouchableOpacity
+          style={[styles.primaryBtn, (!allStagesCompleted || isEnrolling) && styles.disabledBtn]}
+          onPress={handleConfirmEnrollment}
+          disabled={!allStagesCompleted || isEnrolling}
+        >
+          {isEnrolling ? (
+            <ActivityIndicator color="#FFFFFF" size="small" />
+          ) : (
+            <Text style={styles.primaryBtnText}>
+              {allStagesCompleted
+                ? "Confirm & Save (3 Templates)"
+                : `Complete All Stages (${completedCount}/3)`}
             </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.primaryBtn, !consentGranted && styles.disabledBtn]}
-            disabled={!consentGranted}
-            onPress={() => setShowCamera(true)}
-          >
-            <Text style={styles.primaryBtnText}>Open Camera for Enrollment</Text>
-          </TouchableOpacity>
-        </View>
-      )}
-
-      {/* Step 2: Validated Face Preview & Quality Report */}
-      {validatedFace && (
-        <View style={styles.card}>
-          <View style={styles.successBadge}>
-            <Text style={styles.successBadgeText}>✓ Face Validated via ML Kit</Text>
-          </View>
-
-          {validatedFace.imageUri && (
-            <View style={styles.previewBox}>
-              <Image source={{ uri: validatedFace.imageUri }} style={styles.previewImage} />
-            </View>
           )}
-
-          <Text style={styles.metricsHeader}>Capture Quality Assessment</Text>
-          <View style={styles.metricGrid}>
-            <View style={styles.metricItem}>
-              <Text style={styles.metricLabel}>Pose Angles</Text>
-              <Text style={styles.metricValue}>
-                P: {validatedFace.angles?.pitch}° • Y: {validatedFace.angles?.yaw}° • R: {validatedFace.angles?.roll}°
-              </Text>
-            </View>
-            <View style={styles.metricItem}>
-              <Text style={styles.metricLabel}>Eyes Open</Text>
-              <Text style={styles.metricValue}>
-                L: {Math.round((validatedFace.eyesOpen?.left || 0) * 100)}% • R: {Math.round((validatedFace.eyesOpen?.right || 0) * 100)}%
-              </Text>
-            </View>
-            <View style={styles.metricItem}>
-              <Text style={styles.metricLabel}>Face Bounding Box</Text>
-              <Text style={styles.metricValue}>
-                {validatedFace.boundingBox?.width} × {validatedFace.boundingBox?.height} px
-              </Text>
-            </View>
-          </View>
-
-          <View style={styles.actionRow}>
-            <TouchableOpacity
-              style={styles.secondaryBtn}
-              onPress={() => {
-                deleteTempImage(validatedFace?.imageUri);
-                setValidatedFace(null);
-                setShowCamera(true);
-              }}
-            >
-              <Text style={styles.secondaryBtnText}>Retake Photo</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[styles.primaryBtn, isEnrolling && styles.disabledBtn]}
-              onPress={handleConfirmEnrollment}
-              disabled={isEnrolling}
-            >
-              {isEnrolling ? (
-                <ActivityIndicator color="#FFFFFF" size="small" />
-              ) : (
-                <Text style={styles.primaryBtnText}>Confirm & Enroll Template</Text>
-              )}
-            </TouchableOpacity>
-          </View>
-        </View>
-      )}
+        </TouchableOpacity>
+      </View>
 
       <TouchableOpacity
         style={styles.backLink}
         onPress={() => {
-          deleteTempImage(validatedFace?.imageUri);
+          capturedStages.forEach((c) => deleteTempImage(c?.imageUri));
           onBack();
         }}
       >
@@ -291,12 +406,12 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: "700",
     color: "#F8FAFC",
-    marginBottom: 8,
   },
   consentText: {
     color: "#CBD5E1",
     fontSize: 13,
     lineHeight: 19,
+    marginTop: 8,
     marginBottom: 14,
   },
   privacyBullet: {
@@ -323,7 +438,6 @@ const styles = StyleSheet.create({
     padding: 12,
     borderRadius: 8,
     marginTop: 12,
-    marginBottom: 16,
     borderWidth: 1,
     borderColor: "#334155",
   },
@@ -355,12 +469,135 @@ const styles = StyleSheet.create({
     fontWeight: "500",
     flex: 1,
   },
+  progressHeader: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    marginBottom: 16,
+  },
+  progressPill: {
+    backgroundColor: "#0F172A",
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: "#38BDF8",
+  },
+  progressPillText: {
+    color: "#38BDF8",
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  stagesList: {
+    gap: 12,
+    marginBottom: 20,
+  },
+  stageCard: {
+    backgroundColor: "#0F172A",
+    borderRadius: 10,
+    padding: 14,
+    borderWidth: 1,
+    borderColor: "#334155",
+  },
+  stageCardDone: {
+    borderColor: "#166534",
+    backgroundColor: "#061F17",
+  },
+  stageTopRow: {
+    flexDirection: "row",
+    alignItems: "center",
+  },
+  stageBadge: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: "#334155",
+    justifyContent: "center",
+    alignItems: "center",
+    marginRight: 10,
+  },
+  stageBadgeDone: {
+    backgroundColor: "#16A34A",
+  },
+  stageBadgeText: {
+    color: "#FFFFFF",
+    fontSize: 13,
+    fontWeight: "700",
+  },
+  stageInfo: {
+    flex: 1,
+  },
+  stageTitle: {
+    color: "#F8FAFC",
+    fontSize: 14,
+    fontWeight: "600",
+  },
+  stageDesc: {
+    color: "#94A3B8",
+    fontSize: 12,
+  },
+  stageActionBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 8,
+  },
+  stageCaptureBtn: {
+    backgroundColor: "#2563EB",
+  },
+  stageCaptureBtnText: {
+    color: "#FFFFFF",
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  stageRetakeBtn: {
+    backgroundColor: "transparent",
+    borderWidth: 1,
+    borderColor: "#475569",
+  },
+  stageRetakeBtnText: {
+    color: "#94A3B8",
+    fontSize: 12,
+  },
+  stagePreviewContainer: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginTop: 10,
+    padding: 8,
+    backgroundColor: "#0B1528",
+    borderRadius: 8,
+  },
+  stageThumbnail: {
+    width: 50,
+    height: 50,
+    borderRadius: 6,
+    marginRight: 10,
+    backgroundColor: "#1E293B",
+  },
+  stageDetails: {
+    flex: 1,
+  },
+  stageMetricText: {
+    color: "#94A3B8",
+    fontSize: 11,
+    fontFamily: "monospace",
+  },
+  stageMetricStatus: {
+    color: "#4ADE80",
+    fontSize: 11,
+    fontWeight: "600",
+    marginTop: 2,
+  },
+  stageHint: {
+    color: "#64748B",
+    fontSize: 11,
+    marginTop: 8,
+    fontStyle: "italic",
+  },
   primaryBtn: {
     backgroundColor: "#2563EB",
     paddingVertical: 14,
     borderRadius: 10,
     alignItems: "center",
-    flex: 1,
   },
   disabledBtn: {
     backgroundColor: "#334155",
@@ -369,79 +606,6 @@ const styles = StyleSheet.create({
   primaryBtnText: {
     color: "#FFFFFF",
     fontSize: 15,
-    fontWeight: "600",
-  },
-  successBadge: {
-    backgroundColor: "#14532D",
-    paddingVertical: 8,
-    paddingHorizontal: 14,
-    borderRadius: 20,
-    alignSelf: "center",
-    marginBottom: 16,
-  },
-  successBadgeText: {
-    color: "#86EFAC",
-    fontSize: 13,
-    fontWeight: "700",
-  },
-  previewBox: {
-    height: 240,
-    borderRadius: 12,
-    overflow: "hidden",
-    backgroundColor: "#0F172A",
-    marginBottom: 16,
-    borderWidth: 1,
-    borderColor: "#334155",
-  },
-  previewImage: {
-    width: "100%",
-    height: "100%",
-    resizeMode: "cover",
-  },
-  metricsHeader: {
-    fontSize: 14,
-    fontWeight: "700",
-    color: "#94A3B8",
-    textTransform: "uppercase",
-    letterSpacing: 0.5,
-    marginBottom: 10,
-  },
-  metricGrid: {
-    gap: 8,
-    marginBottom: 16,
-  },
-  metricItem: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    backgroundColor: "#0F172A",
-    padding: 10,
-    borderRadius: 8,
-  },
-  metricLabel: {
-    color: "#64748B",
-    fontSize: 13,
-  },
-  metricValue: {
-    color: "#E2E8F0",
-    fontSize: 13,
-    fontFamily: "monospace",
-  },
-  actionRow: {
-    flexDirection: "row",
-    gap: 12,
-  },
-  secondaryBtn: {
-    backgroundColor: "transparent",
-    borderWidth: 1,
-    borderColor: "#475569",
-    paddingVertical: 14,
-    paddingHorizontal: 16,
-    borderRadius: 10,
-    alignItems: "center",
-  },
-  secondaryBtnText: {
-    color: "#CBD5E1",
-    fontSize: 14,
     fontWeight: "600",
   },
   backLink: {

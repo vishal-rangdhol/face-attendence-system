@@ -10,6 +10,7 @@ export interface UserProfile {
 export interface BiometricEnrollment {
   userId: string;
   embedding: number[];
+  embeddings?: number[][];
   embeddingDimension: number;
   modelVersion: string;
   enrolledAt: string;
@@ -32,6 +33,31 @@ export interface FaceBoundingBox {
   height: number;
 }
 
+export interface Point2D {
+  x: number;
+  y: number;
+}
+
+export interface FacialLandmarks {
+  leftEye: Point2D;
+  rightEye: Point2D;
+  noseBase: Point2D;
+  mouthLeft: Point2D;
+  mouthRight: Point2D;
+}
+
+export interface ImageQualityMetrics {
+  sharpness: number;
+  meanLuminance: number;
+  glareRatio: number;
+  isSharp: boolean;
+  isWellLit: boolean;
+  isValid: boolean;
+  rejectReason?: string;
+}
+
+export type LivenessChallengeType = "blink" | "smile" | "head_turn";
+
 export interface FaceValidationResult {
   isValid: boolean;
   reason?: string;
@@ -39,8 +65,10 @@ export interface FaceValidationResult {
   imageWidth?: number;
   imageHeight?: number;
   isLive?: boolean;
-  livenessMethod?: "blink_challenge" | "passive_gate";
+  livenessMethod?: "blink_challenge" | "active_challenge" | "passive_gate";
+  livenessChallenge?: LivenessChallengeType;
   boundingBox?: FaceBoundingBox;
+  landmarks?: FacialLandmarks;
   angles?: {
     pitch: number;
     yaw: number;

@@ -16,13 +16,7 @@ app.use("*", cors());
 // Error handler
 app.onError((err, c) => {
   console.error("[ServerError]", err);
-  return c.json(
-    {
-      error: "Internal Server Error",
-      message: err.message,
-    },
-    500
-  );
+  return c.json({ error: "Internal Server Error" }, 500);
 });
 
 // Mount routes

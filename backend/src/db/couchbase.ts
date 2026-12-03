@@ -18,13 +18,6 @@ export class DuplicateKeyError extends CouchbaseError {
   }
 }
 
-export class DocumentNotFoundError extends CouchbaseError {
-  constructor(public readonly key: string) {
-    super(`Document with key '${key}' was not found`, 404);
-    this.name = "DocumentNotFoundError";
-  }
-}
-
 export interface N1QLQueryResult<T = unknown> {
   results: T[];
   status: "success" | "errors" | "fatal";
@@ -58,7 +51,7 @@ export class CouchbaseClient {
   }
 
   /**
-   * Executes a N1QL query with parameters.
+   * Executes a N1QL query with parameters, retrying transient Couchbase KV/bulk-get errors (12008).
    */
   async query<T = unknown>(
     statement: string,
@@ -71,28 +64,42 @@ export class CouchbaseClient {
       ),
     };
 
-    let response: Response;
-    try {
-      response = await fetch(this.baseUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: this.authHeader,
-        },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(5000),
-      });
-    } catch (err) {
-      throw new CouchbaseError(
-        `Failed to reach Couchbase service at ${this.baseUrl}: ${
-          err instanceof Error ? err.message : String(err)
-        }`
-      );
-    }
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      let response: Response;
+      try {
+        response = await fetch(this.baseUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: this.authHeader,
+          },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(5000),
+        });
+      } catch (err) {
+        throw new CouchbaseError(
+          `Failed to reach Couchbase service at ${this.baseUrl}: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+      }
 
-    const data = (await response.json()) as N1QLQueryResult<T>;
+      const rawText = await response.text();
+      let data: N1QLQueryResult<T>;
+      try {
+        data = JSON.parse(rawText) as N1QLQueryResult<T>;
+      } catch {
+        throw new CouchbaseError(
+          `Couchbase returned non-JSON response (HTTP ${response.status}): ${rawText.slice(0, 200)}`,
+          response.status
+        );
+      }
 
-    if (data.status !== "success") {
+      if (data.status === "success") {
+        return data.results || [];
+      }
+
       const err = data.errors?.[0];
       const code = err?.code;
       const msg = err?.msg || "Query execution failed";
@@ -102,16 +109,22 @@ export class CouchbaseClient {
         throw new DuplicateKeyError(String(namedArgs.key || "unknown"));
       }
 
+      // Retry transient N1QL KV bulk-get errors (code 12008) caused by brief KV hiccups after writes
+      if (code === 12008 && attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, 100 * attempt));
+        continue;
+      }
+
       throw new CouchbaseError(msg, code, data.errors);
     }
 
-    return data.results || [];
+    throw new CouchbaseError("Query execution failed");
   }
 
   /**
    * Atomically inserts a new document. Fails with DuplicateKeyError if key already exists.
    */
-  async insert<T extends Record<string, unknown>>(
+  async insert<T extends object>(
     collection: string,
     key: string,
     document: T
@@ -143,7 +156,7 @@ export class CouchbaseClient {
   /**
    * Atomically upserts a document (replaces if exists, creates if not).
    */
-  async upsert<T extends Record<string, unknown>>(
+  async upsert<T extends object>(
     collection: string,
     key: string,
     document: T

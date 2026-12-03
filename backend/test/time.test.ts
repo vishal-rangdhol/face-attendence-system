@@ -47,6 +47,9 @@ describe("Model Validation Schemas & User ID Security", () => {
 
     const invalid = RegisterUserRequestSchema.safeParse({ name: "" });
     expect(invalid.success).toBe(false);
+
+    const invalidTz = RegisterUserRequestSchema.safeParse({ name: "Alice", timezone: "Mars/Olympus" });
+    expect(invalidTz.success).toBe(false);
   });
 
   test("validates USER_ID_REGEX strictly", () => {
@@ -82,6 +85,23 @@ describe("Model Validation Schemas & User ID Security", () => {
       consentGranted: true,
     });
     expect(invalid.success).toBe(false);
+
+    // Validates optional multi-stage embeddings
+    const validMulti = EnrollBiometricsRequestSchema.safeParse({
+      userId: "usr_123",
+      embedding: embedding192,
+      embeddings: [embedding192, embedding192, embedding192],
+      consentGranted: true,
+    });
+    expect(validMulti.success).toBe(true);
+
+    const invalidMulti = EnrollBiometricsRequestSchema.safeParse({
+      userId: "usr_123",
+      embedding: embedding192,
+      embeddings: [embedding100], // invalid dimensions in multi-stage
+      consentGranted: true,
+    });
+    expect(invalidMulti.success).toBe(false);
   });
 
   test("rejects biometric enrollment with malformed user ID", () => {
@@ -108,6 +128,14 @@ describe("Model Validation Schemas & User ID Security", () => {
       verifiedOnDevice: true,
     });
     expect(invalidUserId.success).toBe(false);
+
+    const invalidTz = SubmitAttendanceRequestSchema.safeParse({
+      userId: "usr_123",
+      similarityScore: 0.91,
+      verifiedOnDevice: true,
+      timezone: "Invalid/Zone_Name",
+    });
+    expect(invalidTz.success).toBe(false);
   });
 });
 
